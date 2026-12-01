@@ -1,195 +1,163 @@
-# Talk to Founder — Maneuver
+<a href="https://livekit.io/">
+  <img src="./.github/assets/livekit-mark.png" alt="LiveKit logo" width="100" height="100">
+</a>
 
-A voice AI web app where a visitor has a real conversation with "Sara," the founder of Maneuver. The agent runs a discovery call by default, flips into Q&A about Maneuver when asked, and drives a synchronized visual layer on screen — slides appear *with* her voice, and a live lead panel fills in as she learns each fact about the caller.
+# LiveKit Agents Starter - Python
 
-Built for the Maneuver intern assignment, using [LiveKit Agents](https://docs.livekit.io/agents/) for the voice loop and Next.js / React for the web frontend.
+A complete starter project for building voice AI apps with [LiveKit Agents for Python](https://github.com/livekit/agents) and [LiveKit Cloud](https://cloud.livekit.io/).
 
----
+The starter project includes:
 
-## What it does
+- A simple voice AI assistant, ready for extension and customization
+- A voice AI pipeline built on [LiveKit Inference](https://docs.livekit.io/agents/models/inference)
+  with [models](https://docs.livekit.io/agents/models) from OpenAI, Cartesia, and Deepgram. More than 50 other model providers are supported, including [Realtime models](https://docs.livekit.io/agents/models/realtime)
+- Eval suite based on the LiveKit Agents [testing & evaluation framework](https://docs.livekit.io/agents/start/testing/)
+- [LiveKit Turn Detector](https://docs.livekit.io/agents/logic/turns/turn-detector/) for contextually-aware speaker detection, with multilingual support
+- [Background voice cancellation](https://docs.livekit.io/transport/media/noise-cancellation/)
+- Deep session insights from LiveKit [Agent Observability](https://docs.livekit.io/deploy/observability/)
+- A Dockerfile ready for [production deployment to LiveKit Cloud](https://docs.livekit.io/deploy/agents/)
 
-- **Real-time voice conversation.** Visitor lands on the page, clicks one button, talks to Sara. Browser audio in, Sara's voice out. Interruptions handled — talk over her and she stops within ~300 ms.
-- **Two modes, one agent.** Discovery is the default — Sara asks about you and what you're working on, one question at a time. Q&A flips automatically when you ask about Maneuver's services, process, or pricing, then she steers back to discovery.
-- **Lead capture.** As Sara learns each fact (name, company, problem, timeline, budget…), an `update_lead_field` tool fires silently and the data is persisted to `agent/leads/<timestamp>.json` on call end, alongside the full transcript.
-- **Follow-up Slack ping.** If `SLACK_WEBHOOK_URL` is configured, the agent fires a real Slack message at call end — a three-sentence LLM-generated summary of the call plus the captured fields and a pointer to the saved transcript. No-op if the webhook isn't set.
-- **Synchronized visual layer.** When Sara mentions services, the services slide appears before she's done with her first sentence. Same for the process diagram, pricing card, and service detail zooms. The agent calls visual tools *before* speaking — visuals lead the voice, not lag it.
-- **Live lead panel.** Captured fields appear in a right-side panel that flashes the just-updated field. The visitor sees what Sara heard.
+This starter app is compatible with any [custom web/mobile frontend](https://docs.livekit.io/frontends/) or [telephony](https://docs.livekit.io/telephony/).
 
----
+## Using coding agents
 
-## Stack
+This project is designed to work with coding agents like [Claude Code](https://claude.com/product/claude-code), [Cursor](https://www.cursor.com/), and [Codex](https://openai.com/codex/).
 
-| Layer | Choice | Why |
-| --- | --- | --- |
-| Voice pipeline | LiveKit Agents (Python) + LiveKit Cloud | Single SDK for STT→LLM→TTS plus turn detection, interruption handling, and frontend transport. One set of creds. |
-| STT | Deepgram Nova-3 (via LiveKit Inference) | Lowest-latency English STT we have ready access to; multilingual mode tolerates accents. |
-| LLM | OpenAI GPT-4.1 mini (via LiveKit Inference) | Started on GPT-5.2 Chat — too slow (~3 s TTFT). 4.1 mini is roughly 3× faster, still reliable for tool calling. |
-| TTS | Cartesia Sonic-3 (via LiveKit Inference) | Lowest TTFB of any TTS we evaluated; "Jacqueline" voice with `speed=0.9` for a more natural founder pace. |
-| Turn detection | LiveKit MultilingualModel + Silero VAD | Context-aware turn endpoints, not just silence detection. Tuned `min_delay` to 0.2 s for snappy responses. |
-| Frontend | Next.js 15 + React 19 + Tailwind 4 + shadcn/ui + Motion | The `agent-starter-react` template ships with these. |
-| Transport | LiveKit data channels (broadcast) | Used instead of RPC because slide commands are fire-and-forget, no destination-identity lookup needed. |
-| State | React Context + reducer | A handful of slots — no need for Zustand or anything heavier. |
-| Persistence | Local JSON files in `agent/leads/` | This is a discovery demo, not a CRM. A `lk shutdown_callback` writes the lead + transcript when the room closes. |
+For your convenience, LiveKit offers both a CLI and an [MCP server](https://docs.livekit.io/reference/developer-tools/docs-mcp/) that can be used to browse and search its documentation. The [LiveKit CLI](https://docs.livekit.io/intro/basics/cli/) (`lk docs`) works with any coding agent that can run shell commands. Install it for your platform:
 
-LiveKit Inference proxies STT/LLM/TTS through LiveKit's infrastructure, so the project only needs **three credentials** total (`LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`) — no separate Deepgram/OpenAI/Cartesia keys.
+**macOS:**
 
----
-
-## Architecture
-
-```mermaid
-flowchart LR
-    user(("Visitor"))
-
-    subgraph Browser ["Browser (Next.js)"]
-        ui["agent-starter-react UI<br/>+ founder/* overlay"]
-        store["FounderProvider<br/>{ activeView, lead }"]
-        data["DataChannel listener"]
-    end
-
-    subgraph LiveKit ["LiveKit Cloud"]
-        room["Room"]
-    end
-
-    subgraph Agent ["Agent worker (Python)"]
-        session["AgentSession"]
-        assistant["Assistant<br/>(persona + tools)"]
-        store2["LeadStore"]
-        kb["maneuver.md KB"]
-    end
-
-    subgraph Inference ["LiveKit Inference"]
-        stt["Deepgram Nova-3"]
-        llm["GPT-4.1 mini"]
-        tts["Cartesia Sonic-3"]
-    end
-
-    user -- mic --> ui
-    ui <-- audio + data --> room
-    room <-- audio + data --> session
-    session --> stt
-    stt --> llm
-    llm --> assistant
-    assistant --> tts
-    tts --> session
-    assistant -. update_lead_field .-> store2
-    assistant -. show_services / pricing / process .-> data
-    data --> store
-    store --> ui
-    kb -. inlined in persona .-> assistant
-    store2 -. on shutdown .-> leads[("agent/leads/&lt;ts&gt;.json")]
+```console
+brew install livekit-cli
 ```
 
-**Key contracts**
+**Linux:**
 
-- The agent's `update_lead_field`, `show_services`, `show_service_detail`, `show_process`, `show_pricing`, and `clear_visual` tools all publish JSON data messages to the room. Topics: `visual` for slide commands, `lead` for lead-panel updates. The frontend's `useFounderDataChannel` hook decodes and dispatches into the reducer.
-- The agent's persona explicitly instructs it to call visual tools *before* speaking the relevant answer — that's how slides land with the first sentence rather than after the third.
-- The KB (`agent/knowledge/maneuver.md`) is inlined into the system prompt. Prompt caching keeps subsequent turns fast.
-
----
-
-## Repository layout
-
-```
-agent/                          # LiveKit Python agent
-├── src/
-│   ├── agent.py                # Entry point — pipeline, Assistant, tools, shutdown
-│   └── lead.py                 # Lead Pydantic model + LeadStore
-├── knowledge/
-│   └── maneuver.md             # Source of truth for Q&A mode
-├── tests/
-│   ├── test_agent.py           # Behavioral tests (persona, grounding, safety)
-│   └── test_lead_capture.py    # Tool-call tests + LeadStore unit tests
-├── leads/                      # JSON artifacts from each call (gitignored)
-└── pyproject.toml
-
-web/                            # Next.js frontend
-├── app/                        # Next 15 app router
-├── components/
-│   ├── app/                    # Layout, welcome, view-controller (template)
-│   ├── agents-ui/              # LiveKit React components (template)
-│   └── founder/                # ↓ new for this project
-│       ├── content.ts          # Mirrored Maneuver content for the slides
-│       ├── state.tsx           # Context + reducer
-│       ├── use-data-channel.ts # Subscribes to RoomEvent.DataReceived
-│       ├── shell.tsx           # Wraps app, mounts overlay + lead panel
-│       ├── overlay.tsx         # Switches on activeView
-│       ├── lead-panel.tsx      # Right-side live lead view
-│       └── slides/             # ServicesSlide, ServiceDetail, ProcessDiagram, PricingCard
-└── package.json
-
-ROADMAP.md                      # The plan I worked against, with each phase checked off
-README.md                       # this file
+```console
+curl -sSL https://get.livekit.io/cli | bash
 ```
 
----
+**Windows:**
 
-## Running locally
+```console
+winget install LiveKit.LiveKitCLI
+```
 
-You need: Python 3.10+, Node 22+, [uv](https://docs.astral.sh/uv/), pnpm, and a LiveKit Cloud account (free).
+The `lk docs` subcommand requires version 2.15.0 or higher. Check your version with `lk --version` and update if needed. Once installed, your coding agent can search and browse LiveKit documentation directly from the terminal:
+
+```console
+lk docs search "voice agents"
+lk docs get-page /agents/start/voice-ai-quickstart
+```
+
+See the [Using coding agents](https://docs.livekit.io/intro/coding-agents/) guide for more details, including MCP server setup.
+
+The project includes a complete [AGENTS.md](AGENTS.md) file for these assistants. You can modify this file to suit your needs. To learn more about this file, see [https://agents.md](https://agents.md).
+
+## Dev Setup
+
+Create a project from this template with the LiveKit CLI (recommended):
 
 ```bash
-# 1. Clone the repo
-git clone <this-repo> talk-to-founder
-cd talk-to-founder
-
-# 2. Install agent deps + download VAD/turn-detector models
-uv sync --project agent
-uv run --project agent python -m livekit.agents download-files
-
-# 3. Install web deps
-pnpm install --dir web
-
-# 4. Auth to LiveKit Cloud and write creds to both .env.local files
-# (Install the lk CLI first via `winget install LiveKit.LiveKitCLI` on Windows
-#  or `brew install livekit-cli` on macOS.)
 lk cloud auth
-lk app env -w -d .env.local agent
-lk app env -w -d .env.local web
-# Then set AGENT_NAME="my-agent" in web/.env.local (required for explicit dispatch).
-# Optional: paste a Slack Incoming Webhook URL into agent/.env.local as
-# SLACK_WEBHOOK_URL="https://hooks.slack.com/services/..." to enable the
-# end-of-call follow-up ping. Skip to leave it disabled.
-
-# 5. In one terminal, start the agent worker in dev mode:
-uv run --project agent python agent/src/agent.py dev
-
-# 6. In a second terminal, start the web app:
-pnpm --dir web dev
-
-# 7. Open http://localhost:3000 and click "Talk to Sara".
+lk agent init my-agent --template agent-starter-python
 ```
 
-### Tests
+The CLI clones the template and configures your environment. Then follow the rest of this guide from [Run the agent](#run-the-agent).
+
+<details>
+<summary>Alternative: Manual setup without the CLI</summary>
+
+Clone the repository and install dependencies to a virtual environment:
+
+```console
+cd agent-starter-python
+uv sync
+```
+
+Sign up for [LiveKit Cloud](https://cloud.livekit.io/) then set up the environment by copying `.env.example` to `.env.local` and filling in the required keys:
+
+- `LIVEKIT_URL`
+- `LIVEKIT_API_KEY`
+- `LIVEKIT_API_SECRET`
+
+You can load the LiveKit environment automatically using the [LiveKit CLI](https://docs.livekit.io/intro/basics/cli/):
 
 ```bash
-uv run --project agent pytest
+lk cloud auth
+lk app env -w -d .env.local
 ```
 
-Nine tests run against a real LLM via LiveKit Inference — they take ~50 s on a warm cache and verify that Sara introduces herself as the founder, doesn't hallucinate personal info, refuses harmful requests, calls `update_lead_field` when the caller introduces themselves, that `LeadStore` writes valid JSON, that the Slack payload builder produces well-formed blocks, and that the LLM-generated call summary lands in the right ballpark.
+</details>
 
----
+## Run the agent
 
-## Notable decisions & trade-offs
+Before your first run, you must download certain models such as [Silero VAD](https://docs.livekit.io/agents/logic/turns/vad/) and the [LiveKit turn detector](https://docs.livekit.io/agents/logic/turns/turn-detector/):
 
-- **LLM choice and latency tuning.** Started on `gpt-5.2-chat-latest` for persona quality, but TTFT was ~3 s — felt slow in a voice loop. Swapped to `gpt-4.1-mini`, tightened `endpointing.min_delay` from 0.5 s to 0.2 s, and turned on `preemptive_tts` so synthesis starts on streaming LLM tokens before the user's turn fully commits. Combined drop: noticeably under 1 s perceived latency on warm calls.
-- **Data channels over RPC for visual commands.** Slide commands are broadcast and don't need a return value. `room.local_participant.publish_data(topic="visual", ...)` reaches all participants with one call, no identity lookup, no per-call promise.
-- **KB inlined into the system prompt vs. RAG.** Maneuver's knowledge base is ~5 KB. Inlining means one prompt prefix that the LLM caches; no extra tool round-trip for Q&A turns. If the KB grew past ~30 KB I'd switch to a `lookup_company_info(topic)` tool with a vector retrieval backend.
-- **Single agent, dynamic mode-switching vs. multi-agent handoff.** The discovery ↔ Q&A flip is described in the persona prompt rather than implemented as separate `Agent` subclasses with a handoff. The single-agent approach is simpler and the LLM handles the switch fluidly. Multi-agent handoff would help if discovery and Q&A had genuinely different tools or system prompts — they don't, here.
-- **Lead persistence: JSON files, not a database.** This is a demo, and Maneuver doesn't need an ORM for a discovery prototype. Each call produces a self-contained file with the lead + full transcript, ready to ingest into anything later.
-- **Mobile.** Slides and visualizer are responsive, but the live lead panel is hidden on `< md` widths. A desktop-first demo is the right framing for "talk to the founder."
+```console
+uv run python src/agent.py download-files
+```
 
----
+Next, run this command to speak to your agent directly in your terminal:
 
+```console
+uv run python src/agent.py console
+```
 
-## Files of interest
+To run the agent for use with a frontend or telephony, use the `dev` command:
 
-If you're reviewing, the load-bearing files are:
+```console
+uv run python src/agent.py dev
+```
 
-- `agent/src/agent.py` — pipeline setup, persona, every tool, shutdown lead-write, silent-user re-engagement hook.
-- `agent/src/lead.py` — Lead schema and persistence.
-- `agent/src/followup.py` — LLM-summary + Slack webhook for the post-call ping.
-- `agent/knowledge/maneuver.md` — what Sara "knows" about Maneuver.
-- `web/components/founder/` — everything that makes the screen react to the agent. `state.tsx` is the reducer; `use-data-channel.ts` is the bridge; `overlay.tsx` is the switch.
+In production, use the `start` command:
 
-`ROADMAP.md` shows the plan I built against and which decisions got made along the way.
+```console
+uv run python src/agent.py start
+```
+
+## Frontend & Telephony
+
+Get started quickly with our pre-built frontend starter apps, or add telephony support:
+
+| Platform | Link | Description |
+|----------|----------|-------------|
+| **Web** | [`livekit-examples/agent-starter-react`](https://github.com/livekit-examples/agent-starter-react) | Web voice AI assistant with React & Next.js |
+| **iOS/macOS** | [`livekit-examples/agent-starter-swift`](https://github.com/livekit-examples/agent-starter-swift) | Native iOS, macOS, and visionOS voice AI assistant |
+| **Flutter** | [`livekit-examples/agent-starter-flutter`](https://github.com/livekit-examples/agent-starter-flutter) | Cross-platform voice AI assistant app |
+| **React Native** | [`livekit-examples/voice-assistant-react-native`](https://github.com/livekit-examples/voice-assistant-react-native) | Native mobile app with React Native & Expo |
+| **Android** | [`livekit-examples/agent-starter-android`](https://github.com/livekit-examples/agent-starter-android) | Native Android app with Kotlin & Jetpack Compose |
+| **Web Embed** | [`livekit-examples/agent-starter-embed`](https://github.com/livekit-examples/agent-starter-embed) | Voice AI widget for any website |
+| **Telephony** | [Documentation](https://docs.livekit.io/telephony/) | Add inbound or outbound calling to your agent |
+
+For advanced customization, see the [complete frontend guide](https://docs.livekit.io/frontends/).
+
+## Tests and evals
+
+This project includes a complete suite of evals, based on the LiveKit Agents [testing & evaluation framework](https://docs.livekit.io/agents/start/testing/). To run them, use `pytest`.
+
+```console
+uv run pytest
+```
+
+## Using this template repo for your own project
+
+Once you've started your own project based on this repo, you should:
+
+1. **Check in your `uv.lock`**: This file is currently untracked for the template, but you should commit it to your repository for reproducible builds and proper configuration management. (The same applies to `livekit.toml`, if you run your agents in LiveKit Cloud)
+
+2. **Remove the git tracking test**: Delete the "Check files not tracked in git" step from `.github/workflows/tests.yml` since you'll now want this file to be tracked. These are just there for development purposes in the template repo itself.
+
+3. **Add your own repository secrets**: You must [add secrets](https://docs.github.com/en/actions/how-tos/writing-workflows/choosing-what-your-workflow-does/using-secrets-in-github-actions) for `LIVEKIT_URL`, `LIVEKIT_API_KEY`, and `LIVEKIT_API_SECRET` so that the tests can run in CI.
+
+## Deploying to production
+
+This project is production-ready and includes a working `Dockerfile`. To deploy it to LiveKit Cloud or another environment, see the [deploying to production](https://docs.livekit.io/deploy/agents/) guide.
+
+## Self-hosted LiveKit
+
+You can also self-host LiveKit instead of using LiveKit Cloud. See the [self-hosting](https://docs.livekit.io/transport/self-hosting/local/) guide for more information. If you choose to self-host, you'll need to also use [model plugins](https://docs.livekit.io/agents/models/#plugins) instead of LiveKit Inference and will need to remove the [LiveKit Cloud noise cancellation](https://docs.livekit.io/transport/media/noise-cancellation/) plugin.
+
+## License
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
