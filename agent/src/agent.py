@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import pathlib
 import textwrap
 from typing import Any, Literal
@@ -22,6 +23,15 @@ from livekit.agents import (
     room_io,
 )
 from livekit.plugins import ai_coustics, silero
+
+# LiveKit plugins must be imported (registered) on the main thread, at module
+# import time. Importing inside build_session() runs on a job thread and crashes
+# with "Plugins must be registered on the main thread". Importing the Google
+# plugin needs no API key, so cascade mode still works without Google creds.
+try:
+    from livekit.plugins import google
+except ImportError:  # google extra not installed: cascade mode only
+    google = None
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 from followup import post_followup
@@ -139,11 +149,19 @@ def _build_instructions() -> str:
 
 
 class Assistant(Agent):
-    def __init__(self, lead_store: LeadStore | None = None) -> None:
-        super().__init__(
-            llm=inference.LLM(model="openai/gpt-4.1-mini"),
-            instructions=_build_instructions(),
-        )
+    def __init__(
+        self,
+        lead_store: LeadStore | None = None,
+        *,
+        use_session_llm: bool = False,
+    ) -> None:
+        # Cascade mode (and the tests) pin a text LLM on the agent. In realtime
+        # mode the session's speech-to-speech model must be used instead, so we
+        # must NOT set an agent-level llm or it would override the realtime one.
+        kwargs: dict[str, Any] = {}
+        if not use_session_llm:
+            kwargs["llm"] = inference.LLM(model="openai/gpt-4.1-mini")
+        super().__init__(instructions=_build_instructions(), **kwargs)
         self.lead_store = lead_store or LeadStore(LEADS_DIR)
 
     async def _broadcast(self, topic: str, payload: dict[str, Any]) -> None:
@@ -254,13 +272,69 @@ def prewarm(proc: JobProcess):
 server.setup_fnc = prewarm
 
 
-@server.rtc_session(agent_name="my-agent")
-async def my_agent(ctx: JobContext):
-    ctx.log_context_fields = {
-        "room": ctx.room.name,
-    }
+def get_voice_mode() -> str:
+    """VOICE_MODE: realtime (Gemini Live direct, own Google key), realtime_lk
+    (Gemini Live through LiveKit Inference, LiveKit creds only) or cascade
+    (STT -> LLM -> TTS)."""
+    mode = os.getenv("VOICE_MODE", "realtime").strip().lower()
+    if mode not in ("realtime", "realtime_lk", "cascade"):
+        logger.warning("unknown VOICE_MODE %r, using realtime", mode)
+        return "realtime"
+    return mode
 
-    session = AgentSession(
+
+def build_session(ctx: JobContext, mode: str | None = None) -> AgentSession:
+    mode = mode or get_voice_mode()
+
+    if mode == "realtime_lk":
+        # Same Gemini Live model, but routed through LiveKit Inference: only the
+        # LIVEKIT_* credentials are needed, no Google key. LiveKit bills it
+        # against his LiveKit Cloud inference credits.
+        return AgentSession(
+            llm=inference.RealtimeModel(
+                model=os.getenv("LK_GEMINI_MODEL", "google/gemini-3.8-live"),
+                voice=os.getenv("LK_GEMINI_VOICE", "Puck"),
+            ),
+            vad=ctx.proc.userdata["vad"],
+            user_away_timeout=10.0,
+        )
+
+    if mode == "realtime":
+        # Speech-to-speech: audio goes straight into Gemini Live and audio comes
+        # straight back. No STT, no separate TTS. Gemini's own server-side VAD
+        # handles turn detection and barge-in, so no turn detector model here.
+        if google is None:
+            raise RuntimeError(
+                "VOICE_MODE=realtime needs the google plugin: run "
+                "'uv sync --project agent' (or set VOICE_MODE=cascade)."
+            )
+
+        model_name = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
+        try:
+            from importlib.metadata import version
+
+            logger.info(
+                "realtime: model=%s livekit-plugins-google=%s google-genai=%s",
+                model_name,
+                version("livekit-plugins-google"),
+                version("google-genai"),
+            )
+        except Exception:
+            pass
+        return AgentSession(
+            llm=google.realtime.RealtimeModel(
+                model=model_name,
+                voice=os.getenv("GEMINI_VOICE", "Aoede"),
+                temperature=0.8,
+            ),
+            # Silero VAD is kept only so user_state_changed ("away") still fires
+            # for the "still with me?" re-engage hook.
+            vad=ctx.proc.userdata["vad"],
+            user_away_timeout=10.0,
+        )
+
+    # cascade: the original pipeline, unchanged.
+    return AgentSession(
         stt=inference.STT(model="deepgram/nova-3", language="multi"),
         tts=inference.TTS(
             model="cartesia/sonic-3",
@@ -275,6 +349,17 @@ async def my_agent(ctx: JobContext):
             preemptive_generation={"preemptive_tts": True},
         ),
     )
+
+
+@server.rtc_session(agent_name="my-agent")
+async def my_agent(ctx: JobContext):
+    ctx.log_context_fields = {
+        "room": ctx.room.name,
+    }
+
+    voice_mode = get_voice_mode()
+    logger.info("starting session in %s mode", voice_mode)
+    session = build_session(ctx, voice_mode)
 
     pending_tasks: set[asyncio.Task[Any]] = set()
 
@@ -297,7 +382,7 @@ async def my_agent(ctx: JobContext):
         pending_tasks.add(task)
         task.add_done_callback(pending_tasks.discard)
 
-    assistant = Assistant()
+    assistant = Assistant(use_session_llm=voice_mode != "cascade")
 
     async def _persist_lead() -> None:
         transcript = [
